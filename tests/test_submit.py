@@ -1,5 +1,7 @@
 """Tests for submit.py — job definition construction.  No network calls."""
+import json
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -7,6 +9,7 @@ import pytest
 # Add repo root to path so we can import submit directly.
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import submit
+import salad_routing
 
 # ── helpers ────────────────────────────────────────────────────────────────────
 
@@ -206,3 +209,92 @@ def test_preview_handles_empty_job_list(capsys):
 def test_preview_prints_first_job(capsys):
     submit._preview([{"container_group_id": "abc"}, {"container_group_id": "def"}])
     assert "abc" in capsys.readouterr().out
+
+
+# ── routing guard ──────────────────────────────────────────────────────────────
+#
+# Kelpie routes by container group UUID. A Portal name is not an id and reaches
+# no group, so a mode configured with a name posts jobs that sit unclaimed with
+# nothing reporting a fault. Both modes must refuse before anything is posted.
+
+_UUID = "0f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a"   # shape only, not a real group
+
+
+def test_group_id_ok_accepts_a_uuid_in_either_case():
+    assert salad_routing.group_id_ok(_UUID)
+    assert salad_routing.group_id_ok(_UUID.upper())
+
+
+@pytest.mark.parametrize("value", [
+    "", None, 0, "a-portal-name", "GPU_CONTAINER_GROUP_ID",
+    _UUID[:-1], " " + _UUID, _UUID + " ",
+])
+def test_group_id_ok_rejects_everything_else(value):
+    assert salad_routing.group_id_ok(value) is False
+
+
+def test_refusal_names_the_value_the_mode_and_the_variable():
+    msg = salad_routing.refusal("a-portal-name", "CPU docking",
+                                "CPU_CONTAINER_GROUP_ID")
+    assert "a-portal-name" in msg
+    assert "CPU docking" in msg
+    assert "CPU_CONTAINER_GROUP_ID" in msg
+    assert salad_routing.refusal(_UUID, "GPU MD", "GPU_CONTAINER_GROUP_ID") is None
+
+
+def _args(manifest, **overrides):
+    fields = {"manifest": str(manifest), "run_prefix": "guard-test", "max": None,
+              "dry_run": False, "allow_duplicate": False, "prod_ns": 1.0,
+              "n_reps": 1, "targets": None, "container_group_id": None}
+    fields.update(overrides)
+    return types.SimpleNamespace(**fields)
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """Neutralise the two steps that would reach the environment or the API."""
+    posted = []
+    monkeypatch.setattr(submit, "_require_env", lambda keys: None)
+    monkeypatch.setattr(submit, "_post_all", lambda jobs, args: posted.append(jobs))
+    return posted
+
+
+def test_submit_cpu_refuses_a_name_before_posting(tmp_path, no_network):
+    manifest = tmp_path / "jobs.json"
+    manifest.write_text(json.dumps({"jobs": [_cpu_spec()]}))
+    with pytest.raises(SystemExit) as exc:
+        submit.submit_cpu(_args(manifest), "bucket", "a-portal-name")
+    assert "UUID" in str(exc.value)
+    assert no_network == [], "nothing may be posted once the group id is refused"
+
+
+def test_submit_gpu_refuses_a_name_before_posting(tmp_path, no_network):
+    manifest = tmp_path / "matrix.json"
+    manifest.write_text(json.dumps({"complexes": [_gpu_complex()]}))
+    with pytest.raises(SystemExit) as exc:
+        submit.submit_gpu(_args(manifest), "bucket", "a-portal-name")
+    assert "UUID" in str(exc.value)
+    assert no_network == []
+
+
+def test_submit_cpu_accepts_a_uuid(tmp_path, no_network):
+    manifest = tmp_path / "jobs.json"
+    manifest.write_text(json.dumps({"jobs": [_cpu_spec()]}))
+    submit.submit_cpu(_args(manifest), "bucket", _UUID)
+    assert len(no_network) == 1
+
+
+def test_submit_gpu_accepts_a_uuid(tmp_path, no_network):
+    manifest = tmp_path / "matrix.json"
+    manifest.write_text(json.dumps({"complexes": [_gpu_complex()]}))
+    submit.submit_gpu(_args(manifest), "bucket", _UUID)
+    assert len(no_network) == 1
+
+
+def test_dry_run_warns_but_does_not_refuse(tmp_path, capsys, no_network):
+    manifest = tmp_path / "jobs.json"
+    manifest.write_text(json.dumps({"jobs": [_cpu_spec()]}))
+    submit.submit_cpu(_args(manifest, dry_run=True), "bucket", "a-portal-name")
+    out = capsys.readouterr().out
+    assert "not a UUID" in out
+    assert no_network == []
