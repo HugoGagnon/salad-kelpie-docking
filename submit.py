@@ -29,6 +29,8 @@ import re
 import subprocess
 import sys
 
+from salad_routing import group_id_ok, refusal
+
 KELPIE_API_URL = os.getenv("KELPIE_API_URL", "https://kelpie.saladexamples.com")
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -127,11 +129,17 @@ def submit_cpu(args, bucket: str, cgid: str) -> None:
         jobs = jobs[: args.max]
     print(f"{len(jobs)} CPU docking job(s) | prefix: {run_prefix}/")
     if args.dry_run:
+        # A dry run inspects rather than refuses, but it must not print a job
+        # definition carrying an unroutable group id without saying so.
+        if not group_id_ok(cgid):
+            print(f"  !! container group {cgid!r} is not a UUID; a real "
+                  f"submission will refuse it.")
         _preview(jobs)
         return
     _require_env(["SALAD_API_KEY", "SALAD_ORGANIZATION", "SALAD_PROJECT", "R2_BUCKET"])
-    if not cgid:
-        sys.exit("CPU_CONTAINER_GROUP_ID not set")
+    bad = refusal(cgid, "CPU docking", "CPU_CONTAINER_GROUP_ID")
+    if bad:
+        sys.exit(bad)
     _post_all(jobs, args)
 
 
@@ -229,11 +237,17 @@ def submit_gpu(args, bucket: str, cgid: str) -> None:
     print(f"{len(complexes)} complex(es) × {args.n_reps} rep(s) = {len(jobs)} GPU MD job(s)")
     print(f"prefix: {run_prefix}/ | total: {total_ns:.0f} ns")
     if args.dry_run:
+        # A dry run inspects rather than refuses, but it must not print a job
+        # definition carrying an unroutable group id without saying so.
+        if not group_id_ok(cgid):
+            print(f"  !! container group {cgid!r} is not a UUID; a real "
+                  f"submission will refuse it.")
         _preview(jobs)
         return
     _require_env(["SALAD_API_KEY", "SALAD_ORGANIZATION", "SALAD_PROJECT", "R2_BUCKET"])
-    if not cgid:
-        sys.exit("GPU_CONTAINER_GROUP_ID not set")
+    bad = refusal(cgid, "GPU MD", "GPU_CONTAINER_GROUP_ID")
+    if bad:
+        sys.exit(bad)
     _post_all(jobs, args)
 
 
